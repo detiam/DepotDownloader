@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "steam[client] @ git+https://github.com/detiam/steam_websocket.git@e00f4b547d1339a48195d2518845cccfa71ce669",
+#   "steam[client] @ git+https://github.com/detiam/steam_websocket.git@0a8499b61580bef82861f5d9532cf21e888bda0c",
 #   "requests[socks]>=2.32",
 #   "tqdm>=4.67",
 #   "pip_system_certs>=5.3",
@@ -14,6 +14,8 @@ import pip_system_certs.wrapt_requests; pip_system_certs.wrapt_requests.inject_t
 import os
 import re
 import sys
+from collections import deque
+import gevent
 import vdf
 import time
 import lzma
@@ -34,7 +36,7 @@ from queue import PriorityQueue, Full
 from dataclasses import dataclass, field, replace
 from urllib3.util import parse_url, Url
 from requests.adapters import HTTPAdapter
-from concurrent.futures import ThreadPoolExecutor, Future, as_completed
+from concurrent.futures import ThreadPoolExecutor, Future, FIRST_COMPLETED, wait
 from compression.zstd import decompress as ZSTD_uncompress
 
 from steam.utils.web import make_requests_session, APIHost, DEFAULT_PARAMS
@@ -136,6 +138,14 @@ else:
         termios.tcsetattr(fd, termios.TCSANOW, original_settings)
     atexit.register(restore_terminal)
 
+class CDNAuthenticationRequired(Exception):
+    pass
+
+
+class ChunkWriteError(Exception):
+    pass
+
+
 class FileDownload:
     def __init__(self, depot_downloader:DepotDownloader, depot_file:DepotFile, save_path=None):
         self.depot_downloader = depot_downloader
@@ -190,74 +200,74 @@ class FileDownload:
 
     def download_file_and_save(self):
         for chunk in self.depot_file.chunks:
-            self.download_chunk_and_save(chunk, self.depot_downloader.retry_num)
-
-    def download_chunk_and_save(self, chunk, max_attempts=3):
-        chunk_id = chunk.sha.hex()
-        self.depot_downloader.tqdm.set_postfix_str(
-            self.file_path.as_posix()[-(shutil.get_terminal_size().columns // 4):])
-        data = self.get_chunk(chunk_id, max_attempts)
-        with self.file_path.open('rb+') as file:
-            file.seek(chunk.offset, 0)
-            file.write(data)
-
-    def get_chunk(self, chunk_id, max_attempts=3):
-        cs = self.depot_downloader.get_content_server()
-
-        for attempt in range(max_attempts):
-            path = f'/depot/{self.depot_id}/chunk/{chunk_id}'
-            try:
-                resp = self.depot_downloader.web.get(cs.parsed_url._replace(path=path).url, timeout=10)
-
-                if resp.ok:
-                    data = symmetric_decrypt(resp.content, self.depot_downloader.depot_key)
-
-                    if data[:2] == b'VZ':
-                        if data[-2:] != b'zv':
-                            raise SteamError("%s %s VZ: Invalid footer: %s" % (self.file_path, chunk_id, repr(data[-2:])))
-                        if data[2:3] != b'a':
-                            raise SteamError("%s %s VZ: Invalid version: %s" % (self.file_path, chunk_id, repr(data[2:3])))
-
-                        vzfilter = lzma._decode_filter_properties(lzma.FILTER_LZMA1, data[7:12]) # type: ignore[reportAttributeAccessIssue]
-                        vzdec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[vzfilter])
-                        checksum, decompressed_size = struct.unpack_from('<II', data, -10)
-                        # decompress_size is needed since lzma will sometime produce longer output
-                        # [12:-9] is need as sometimes lzma will produce shorter output
-                        # together they get us the right data
-                        data = vzdec.decompress(data[12:-9])[:decompressed_size]
-                        if crc32(data) != checksum:
-                            raise SteamError("%s %s VZ: CRC32 checksum doesn't match for decompressed data" % (self.file_path, chunk_id))
-                    elif data[:3] == b'VSZ':
-                        if data[-3:] != b'zsv':
-                            raise SteamError("%s %s VSZ: Invalid footer: %s" % (self.file_path, chunk_id, repr(data[-2:])))
-                        if data[3:4] != b'a':
-                            raise SteamError("%s %s VSZ: Invalid version: %s" % (self.file_path, chunk_id, repr(data[2:3])))
-
-                        #crc32_header = struct.unpack_from('<I', data, 4)[0]
-                        crc32_footer, decompressed_size = struct.unpack_from('<II', data, -15)
-                        data = ZSTD_uncompress(data[8 : -15])[:decompressed_size]
-                        if crc32(data) != crc32_footer:
-                            raise SteamError("%s %s VSZ: CRC32 checksum doesn't match for decompressed data" % (self.file_path, chunk_id))
-                    else:
-                        with ZipFile(BytesIO(data)) as zf:
-                            data = zf.read(zf.filelist[0])
-
-                    return data
-                elif 400 <= resp.status_code < 500:
-                    raise SteamError(f'{cs.parsed_url.host}: {resp}', EResult.BadResponse)
-            except Exception as exp:
-                self.log.debug("%s %s Request error (attempt %d/%d): %s",
-                             self.file_path, chunk_id, attempt+1, max_attempts, exp)
-
-                if attempt == max_attempts - 1:
-                    raise SteamError(f"Chunk {chunk_id} failed after {max_attempts} attempts, {exp}")
-
-            self.depot_downloader.remove_content_server(cs)
-            time.sleep(1)  # Add a delay before retrying
-            # Get a new server for the next attempt
+            attempts = 0
             cs = self.depot_downloader.get_content_server()
+            while attempts < self.depot_downloader.retry_num:
+                attempts += 1
+                try:
+                    self.download_chunk_and_save(chunk, cs, attempts)
+                    break
+                except ChunkWriteError:
+                    raise
+                except Exception as exp:
+                    if attempts >= self.depot_downloader.retry_num:
+                        raise SteamError(f"Chunk {chunk.sha.hex()} failed after {attempts} attempts, {exp}") from exp
+                    cs = self.depot_downloader.get_content_server(
+                        cs,
+                        auth_failed=isinstance(exp, CDNAuthenticationRequired),
+                    )
 
-        raise RuntimeError
+    def download_chunk_and_save(self, chunk, content_server:"ContentServer", attempt=1):
+        if attempt > 1:
+            time.sleep(1)
+
+        chunk_id = chunk.sha.hex()
+        data = self.get_chunk(chunk_id, content_server)
+        try:
+            with self.file_path.open('rb+') as file:
+                file.seek(chunk.offset, 0)
+                file.write(data)
+        except OSError as exp:
+            raise ChunkWriteError(f"Failed to write chunk {chunk_id} to {self.file_path}: {exp}") from exp
+
+    def get_chunk(self, chunk_id, cs:"ContentServer"):
+        path = f'/depot/{self.depot_id}/chunk/{chunk_id}'
+        resp = self.depot_downloader.web.get(cs.parsed_url._replace(path=path).url, timeout=10)
+
+        if resp.status_code in (401, 403):
+            raise CDNAuthenticationRequired(f'{cs.parsed_url.host}: {resp}')
+        if not resp.ok:
+            raise SteamError(f'{cs.parsed_url.host}: {resp}', EResult.BadResponse)
+
+        data = symmetric_decrypt(resp.content, self.depot_downloader.depot_key)
+
+        if data[:2] == b'VZ':
+            if data[-2:] != b'zv':
+                raise SteamError("%s %s VZ: Invalid footer: %s" % (self.file_path, chunk_id, repr(data[-2:])))
+            if data[2:3] != b'a':
+                raise SteamError("%s %s VZ: Invalid version: %s" % (self.file_path, chunk_id, repr(data[2:3])))
+
+            vzfilter = lzma._decode_filter_properties(lzma.FILTER_LZMA1, data[7:12]) # type: ignore[reportAttributeAccessIssue]
+            vzdec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[vzfilter])
+            checksum, decompressed_size = struct.unpack_from('<II', data, -10)
+            data = vzdec.decompress(data[12:-9])[:decompressed_size]
+            if crc32(data) != checksum:
+                raise SteamError("%s %s VZ: CRC32 checksum doesn't match for decompressed data" % (self.file_path, chunk_id))
+        elif data[:3] == b'VSZ':
+            if data[-3:] != b'zsv':
+                raise SteamError("%s %s VSZ: Invalid footer: %s" % (self.file_path, chunk_id, repr(data[-2:])))
+            if data[3:4] != b'a':
+                raise SteamError("%s %s VSZ: Invalid version: %s" % (self.file_path, chunk_id, repr(data[2:3])))
+
+            crc32_footer, decompressed_size = struct.unpack_from('<II', data, -15)
+            data = ZSTD_uncompress(data[8 : -15])[:decompressed_size]
+            if crc32(data) != crc32_footer:
+                raise SteamError("%s %s VSZ: CRC32 checksum doesn't match for decompressed data" % (self.file_path, chunk_id))
+        else:
+            with ZipFile(BytesIO(data)) as zf:
+                data = zf.read(zf.filelist[0])
+
+        return data
 
 
 @dataclass(frozen=True, order=True)
@@ -279,7 +289,7 @@ class ContentServer:
     def __post_init__(self):
         object.__setattr__(self, 'priority', self.raw_dict['priority_class'])
 
-    def replace_query(self, query:str, expiration_time:int=0):
+    def replace_query(self, query:str|None, expiration_time:int=0):
         return replace(self, query_expiration_time=expiration_time, parsed_url=self.parsed_url._replace(query=query))
 
     replace_token = replace_query
@@ -360,6 +370,7 @@ class DepotDownloader:
         self.web.mount('http://', adapters)
         self.web.mount('https://', adapters)
         self.servers:PriorityQueue[ContentServer] = PriorityQueue()
+        self.active_content_server:ContentServer|None = None
         for i, server_url in enumerate(map(str, reversed(custom_servers)), start=1):
             self.servers.put(ContentServer.from_str(server_url, priority=-i))
         self.fetch_content_server(cell_id)
@@ -421,49 +432,81 @@ class DepotDownloader:
 
 
     def remove_content_server(self, cs:ContentServer) -> bool:
+        if self.active_content_server is cs:
+            self.active_content_server = None
+            self.log.info(f'Removed server: {cs.parsed_url.host}')
+            return True
+
         with self.servers.mutex:
             try:
                 self.servers.queue.remove(cs)
             except ValueError:
-                return False # For threading
+                return False
 
             heapify(self.servers.queue)
-
             self.servers.unfinished_tasks -= 1
             if self.servers.unfinished_tasks == 0:
                 self.servers.all_tasks_done.notify_all()
-
             self.servers.not_full.notify()
 
-        self.log.debug(f'Removed server: {cs.parsed_url.host}')
+        self.log.info(f'Removed server: {cs.parsed_url.host}')
         return True
 
-    def get_content_server(self) -> ContentServer:
-        cs: ContentServer
-
-        while True:
-            if not self.servers._qsize():
-                raise SteamError("No content server")
-            cs = self.servers.queue[0]
-
-            if self.cdn and cs.parsed_url.query is None:
-                self.remove_content_server(cs)
-                try:
-                    msg = self.cdn.get_cdn_auth_token(self.depot_id, cs.parsed_url.host, self.app_id)
-                    cs = cs.replace_token(msg.token, msg.expiration_time)
-                    break
-                except Exception as e:
-                    if isinstance(e, SteamError) and e.eresult == EResult.Fail: # Fail means token unneeded seems
-                        cs = cs.replace_token('')
-                        break
-                    else:
-                        self.log.warning(f'{e}')
+    # Only the coordinator thread may select servers or call the Steam client.
+    def get_content_server(self, failed_cs:"ContentServer|None"=None, *, auth_failed=False) -> ContentServer:
+        if failed_cs is not None and self.active_content_server is failed_cs:
+            query = failed_cs.parsed_url.query
+            if auth_failed and self.cdn and query != '':
+                self.active_content_server = failed_cs.replace_token(None)
             else:
+                self.remove_content_server(failed_cs)
+
+        last_token_error = None
+        while True:
+            if self.active_content_server is None:
+                if self.servers.empty():
+                    message = 'No content server'
+                    if last_token_error is not None:
+                        message += f'; CDN token request failed: {last_token_error}'
+                    raise SteamError(message) from last_token_error
+                cs = self.servers.get_nowait()
+                self.servers.task_done()
+                self.active_content_server = cs
+            else:
+                cs = self.active_content_server
+
+            if not self.cdn:
                 return cs
 
-        self.servers.put(cs)
-        self.log.info('Updated server token: ' + cs.parsed_url.host)
-        return cs
+            query = cs.parsed_url.query
+            token_expiring = (
+                query not in (None, '')
+                and cs.query_expiration_time > 0
+                and cs.query_expiration_time <= int(time.time()) + 30
+            )
+            if query is not None and not token_expiring:
+                return cs
+
+            try:
+                msg = self.cdn.get_cdn_auth_token(self.depot_id, cs.parsed_url.host, self.app_id)
+            except SteamError as e:
+                if e.eresult == EResult.Fail:
+                    cs = cs.replace_token('')
+                    self.active_content_server = cs
+                    self.log.info(f'Content server does not require a token: {cs.parsed_url.host}')
+                    return cs
+                last_token_error = e
+                self.log.warning(f'CDN token request failed for {cs.parsed_url.host}: {e}')
+                self.active_content_server = None
+            except Exception as e:
+                last_token_error = e
+                self.log.warning(f'CDN token request failed for {cs.parsed_url.host}: {e}')
+                self.active_content_server = None
+            else:
+                cs = cs.replace_token(msg.token.removeprefix('?'), msg.expiration_time)
+                self.active_content_server = cs
+                self.log.info('Updated server token: ' + cs.parsed_url.host)
+                return cs
 
     def discard_paths_in_manifest(self, paths_in_dir:set[str]=set()):
         for depot_file in self.manifest:
@@ -473,42 +516,75 @@ class DepotDownloader:
     def download(self, pattern:str='', paths_in_dir:set[str]=set()):
         executor = ThreadPoolExecutor(max_workers=self.thread_num)
         try:
+            if self.retry_num < 1:
+                raise ValueError('retry_num must be at least 1')
+
             compiled_pattern = re.compile(pattern)
-            futures:list[Future] = []
+            pending = deque()
+            in_flight:dict[Future, tuple[FileDownload, object, str, str, int, ContentServer]] = {}
 
             for depot_file in self.manifest:
-                #depot_file.chunks.sort(key=lambda x: x.offset)
                 posix_filename = Path(depot_file.filename).as_posix()
                 paths_in_dir.discard(posix_filename)
-                if pattern and not compiled_pattern.search(posix_filename): continue
+                if pattern and not compiled_pattern.search(posix_filename):
+                    continue
 
                 if posix_filename in self.chunk_dict:
                     self.tqdm.set_postfix_str(
                         posix_filename[-(shutil.get_terminal_size().columns // 4):])
 
                 file_downloader = FileDownload(self, depot_file)
-
                 for chunk in depot_file.chunks:
                     chunk_key = f'{chunk.offset}_{chunk.sha.hex()}'
-
                     if chunk_key in self.chunk_dict.get(posix_filename, {}):
                         self.tqdm.update(chunk.cb_original)
                     else:
-                        future = executor.submit(
-                            file_downloader.download_chunk_and_save,
-                            chunk,
-                            self.retry_num
+                        pending.append((file_downloader, chunk, chunk_key, posix_filename, 0))
+
+            while pending or in_flight:
+                while pending and len(in_flight) < self.thread_num:
+                    file_downloader, chunk, chunk_key, path, completed_attempts = pending.popleft()
+                    cs = self.get_content_server()
+                    attempt = completed_attempts + 1
+                    self.tqdm.set_postfix_str(
+                        path[-(shutil.get_terminal_size().columns // 4):])
+                    future = executor.submit(
+                        file_downloader.download_chunk_and_save,
+                        chunk,
+                        cs,
+                        attempt,
+                    )
+                    in_flight[future] = (
+                        file_downloader, chunk, chunk_key, path, attempt, cs)
+
+                # Native Future waits do not run the Steam client's gevent hub.
+                done, _ = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
+                if not done:
+                    gevent.sleep(0)
+                    continue
+
+                for future in done:
+                    file_downloader, chunk, chunk_key, path, attempt, cs = in_flight.pop(future)
+                    try:
+                        future.result()
+                    except ChunkWriteError:
+                        raise
+                    except Exception as exp:
+                        self.log.debug("%s %s Request error (attempt %d/%d): %s",
+                                       file_downloader.file_path, chunk.sha.hex(),
+                                       attempt, self.retry_num, exp)
+                        if attempt >= self.retry_num:
+                            raise SteamError(
+                                f"Chunk {chunk.sha.hex()} failed after {attempt} attempts, {exp}") from exp
+
+                        self.get_content_server(
+                            cs,
+                            auth_failed=isinstance(exp, CDNAuthenticationRequired),
                         )
-
-                        future.add_done_callback(
-                            lambda f, ck=chunk_key, cb=chunk.cb_original, path=posix_filename:
-                                self._handle_chunk_result(f, ck, cb, path)
-                        )
-
-                        futures.append(future)
-
-            for f in as_completed(futures):
-                _ = f.result()
+                        pending.append((file_downloader, chunk, chunk_key, path, attempt))
+                    else:
+                        self._handle_chunk_result(chunk_key, chunk.cb_original, path)
+                gevent.sleep(0)
         except KeyboardInterrupt:
             tqdm.write(f'Depot {self.depot_id}: cancelled; this needs up to 10 seconds for all connections to close.')
             self.discard_paths_in_manifest(paths_in_dir)
@@ -526,11 +602,8 @@ class DepotDownloader:
                     self.save_chunk_dict()
             except KeyboardInterrupt:
                 pass
-            #time.sleep(1) # wait for another KeyboardInterrupt to cancell all download
 
-    def _handle_chunk_result(self, future:Future, chunk_key, chunk_size, path:str):
-        if future.cancelled() or future.exception() is not None:
-            return
+    def _handle_chunk_result(self, chunk_key, chunk_size, path:str):
         self.tqdm.update(chunk_size)
         with self.chunk_dict_lock:
             self.chunk_dict[path].append(chunk_key)

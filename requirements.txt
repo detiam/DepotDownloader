@@ -1,4 +1,4 @@
-steam[client] @ git+https://github.com/detiam/steam_websocket.git@e00f4b547d1339a48195d2518845cccfa71ce669
+steam[client] @ git+https://github.com/detiam/steam_websocket.git@0a8499b61580bef82861f5d9532cf21e888bda0c
 requests[socks]>=2.32
 tqdm>=4.67
 pip_system_certs>=5.3
