@@ -43,8 +43,8 @@ parser = argparse.ArgumentParser(
     description='Depot Downloader, write in Python.',
     epilog=f"Use Ctrl+C to cancel the download, double-tap to cancel all downloads. GIL: {sys._is_gil_enabled()}")
 
-parser.add_argument('-r', '--retry', type=int, default=5,
-    help='how many retries for downloading a chunk, default 5')
+parser.add_argument('-r', '--retry', type=int, default=3,
+    help='how many retries for downloading a chunk, default 3')
 parser.add_argument('-t', '--thread', type=int, default=32,
     help='how many chunk downloading in parallel, default 32')
 parser.add_argument('-i', '--integrity', action='store_true', dest='verify_integrity',
@@ -119,7 +119,7 @@ if sys.platform == 'win32':
     for sig in (
         SIGINT,
         SIGTERM,
-        SIGBREAK,
+        SIGBREAK
     ):
         signal(sig, _interrupt_handler)
 else:
@@ -145,7 +145,6 @@ class FileDownload:
         self.depot_id = self.depot_file.manifest.depot_id
         filename = Path(depot_file.filename)
         self.file_path:Path = (save_path or self.depot_downloader.save_path) / filename
-        self.lock = Lock()
 
         if depot_file.is_file:
             if self.file_path.exists():
@@ -192,16 +191,16 @@ class FileDownload:
         for chunk in self.depot_file.chunks:
             self.download_chunk_and_save(chunk, self.depot_downloader.retry_num)
 
-    def download_chunk_and_save(self, chunk, max_attempts=5):
+    def download_chunk_and_save(self, chunk, max_attempts=3):
         chunk_id = chunk.sha.hex()
         self.depot_downloader.tqdm.set_postfix_str(
             self.file_path.as_posix()[-(shutil.get_terminal_size().columns // 4):])
         data = self.get_chunk(chunk_id, max_attempts)
-        with self.lock, self.file_path.open('rb+') as file:
+        with self.file_path.open('rb+') as file:
             file.seek(chunk.offset, 0)
             file.write(data)
 
-    def get_chunk(self, chunk_id, max_attempts=5):
+    def get_chunk(self, chunk_id, max_attempts=3):
         server, token = self.depot_downloader.get_content_server()
 
         for attempt in range(max_attempts):
@@ -340,7 +339,7 @@ class DepotDownloader:
                  app_id=0,
                  cell_id=0,
                  thread_num=32,
-                 retry_num=5,
+                 retry_num=3,
                  max_servers=20,
                  cdn_client:CDNClient|None=None,
                  custom_servers:Iterable[str]=[],
@@ -524,7 +523,7 @@ class DepotDownloader:
             #time.sleep(1) # wait for another KeyboardInterrupt to cancell all download
 
     def _handle_chunk_result(self, future:Future, chunk_key, chunk_size, path:str):
-        if future.cancelled():
+        if future.cancelled() or future.exception() is not None:
             return
         self.tqdm.update(chunk_size)
         with self.lock:
