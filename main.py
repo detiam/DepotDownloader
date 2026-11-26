@@ -9,7 +9,7 @@
 # ]
 # ///
 
-import pip_system_certs.wrapt_requests; pip_system_certs.wrapt_requests.inject_truststore()
+import pip_system_certs.wrapt_requests; pip_system_certs.wrapt_requests.inject_truststore() # type: ignore
 
 import os
 import re
@@ -28,10 +28,11 @@ from pathlib import Path
 from hashlib import file_digest
 from binascii import crc32, unhexlify
 from zipfile import ZipFile
-from collections import deque
-from collections.abc import Iterable
-from threading import RLock as Lock
-from urllib3.util import parse_url
+from heapq import heapify
+from threading import Lock
+from queue import PriorityQueue, Full
+from dataclasses import dataclass, field, replace
+from urllib3.util import parse_url, Url
 from requests.adapters import HTTPAdapter
 from concurrent.futures import ThreadPoolExecutor, Future, as_completed
 from compression.zstd import decompress as ZSTD_uncompress
@@ -201,12 +202,12 @@ class FileDownload:
             file.write(data)
 
     def get_chunk(self, chunk_id, max_attempts=3):
-        server, token = self.depot_downloader.get_content_server()
+        cs = self.depot_downloader.get_content_server()
 
         for attempt in range(max_attempts):
-            url = f'{server}/depot/{self.depot_id}/chunk/{chunk_id}{token}'
+            path = f'/depot/{self.depot_id}/chunk/{chunk_id}'
             try:
-                resp = self.depot_downloader.web.get(url, timeout=10)
+                resp = self.depot_downloader.web.get(cs.parsed_url._replace(path=path).url, timeout=10)
 
                 if resp.ok:
                     data = symmetric_decrypt(resp.content, self.depot_downloader.depot_key)
@@ -242,87 +243,70 @@ class FileDownload:
                             data = zf.read(zf.filelist[0])
 
                     return data
-                elif resp.status_code == 403:
-                    # token missing maybe?
-                    raise SteamError(f'{server}: {resp}')
                 elif 400 <= resp.status_code < 500:
-                    raise SteamError("%s %s HTTP Error %s" % (self.file_path, chunk_id, resp.status_code))
+                    raise SteamError(f'{cs.parsed_url.host}: {resp}', EResult.BadResponse)
             except Exception as exp:
                 self.log.debug("%s %s Request error (attempt %d/%d): %s",
                              self.file_path, chunk_id, attempt+1, max_attempts, exp)
 
                 if attempt == max_attempts - 1:
-                    self.log.error(f"Failed to download chunk {chunk_id} after {max_attempts} attempts, {exp}")
-                    raise
+                    raise SteamError(f"Chunk {chunk_id} failed after {max_attempts} attempts, {exp}")
 
-            # Get a new server for the next attempt
+            self.depot_downloader.remove_content_server(cs)
             time.sleep(1)  # Add a delay before retrying
-            server, token = self.depot_downloader.get_content_server(rotate=True)
+            # Get a new server for the next attempt
+            cs = self.depot_downloader.get_content_server()
 
         raise RuntimeError
 
-class SingletonDeque(deque):
-    _instance = None
-    _initialized = False
 
-    def __new__(cls, *args, **kwargs):
-        if not cls._instance:
-            cls._instance = super().__new__(cls, *args, **kwargs)
-        return cls._instance
+@dataclass(frozen=True, order=True)
+class ContentServer:
+    """ContentServer class
+    Attributes:
+        query_expiration_time (int): Unix time, The expiration data of the cdn auth token/parsed_url query part.
+        parsed_url (Url): The parsed URL of the content server, _replace() path when using.
+        raw_dict (dict[str, str|int|float]): The raw api response.
+    """
+    priority: int = field(init=False)
+    query_expiration_time:int
+    parsed_url:Url
+    raw_dict:dict[str, str|int|float] = field(compare=False)
 
-    def __init__(self, *args, **kwargs):
-        if not self._initialized:
-            self._initialized = True
-            self._lock = Lock()
-            super().__init__(*args, **kwargs)
+    def __str__(self):
+        return self.parsed_url.url
 
-    def append(self, item):
-        with self._lock:
-            super().append(item)
+    def __post_init__(self):
+        object.__setattr__(self, 'priority', self.raw_dict['priority_class'])
 
-    def appendleft(self, item):
-        with self._lock:
-            super().appendleft(item)
+    def replace_query(self, query:str, expiration_time:int=0):
+        return replace(self, query_expiration_time=expiration_time, parsed_url=self.parsed_url._replace(query=query))
 
-    def pop(self):
-        with self._lock:
-            return super().pop()
+    replace_token = replace_query
 
-    def popleft(self):
-        with self._lock:
-            return super().popleft()
+    @classmethod
+    def from_dict(cls, server:dict[str, str|int|float]):
+        return cls(
+            query_expiration_time=0,
+            parsed_url=Url(
+                scheme='http' if server['https_support'] == 'unavailable' else 'https',
+                host=server['host']),
+            raw_dict=server
+        )
 
-    def remove(self, value):
-        with self._lock:
-            return super().remove(value)
-
-    def __len__(self):
-        with self._lock:
-            return super().__len__()
-
-    def __contains__(self, item):
-        with self._lock:
-            return super().__contains__(item)
-
-    def __getitem__(self, index):
-        with self._lock:
-            return super().__getitem__(index)
-
-    def __setitem__(self, index, value):
-        with self._lock:
-            super().__setitem__(index, value)
-
-    def __delitem__(self, index):
-        with self._lock:
-            super().__delitem__(index)
-
-    def __iter__(self):
-        with self._lock:
-            return super().__iter__()
-
-    def __reversed__(self):
-        with self._lock:
-            return super().__reversed__()
+    @classmethod
+    def from_str(cls, server_str:str, priority:int=0):
+        parsed_url = parse_url(server_str)
+        return cls(
+            query_expiration_time=0,
+            parsed_url=parsed_url,
+            raw_dict={
+                'host': parsed_url.host,
+                'vhost': parsed_url.host,
+                'https_support': 'unavailable' if parsed_url.scheme == 'http' else 'mandatory',
+                'priority_class': priority
+            }
+        )
 
 class TqdmLoggingHandler(logging.Handler):
     def __init__(self, format_str=None):
@@ -342,12 +326,12 @@ class DepotDownloader:
                  retry_num=3,
                  max_servers=20,
                  cdn_client:CDNClient|None=None,
-                 custom_servers:Iterable[str]=[],
+                 custom_servers:list[str]=[],
                  save_path:Path|str|None=None,
                  verify_integrity=False,
                  level=logging.INFO):
 
-        self.lock = Lock()
+        self.chunk_dict_lock = Lock()
         self.manifest = manifest
         self.depot_id = self.manifest.depot_id
         self.depot_key = depot_key
@@ -366,7 +350,7 @@ class DepotDownloader:
         self.chunk_dict_path = self._get_chunk_saves()
         self.save_path = Path(save_path) if save_path else Path(str(self.depot_id))
         try:
-            with self.lock, self.chunk_dict_path.open(encoding='utf-8') as f:
+            with self.chunk_dict_lock, self.chunk_dict_path.open(encoding='utf-8') as f:
                 self.chunk_dict:dict = json.load(f)
         except json.decoder.JSONDecodeError:
             self.chunk_dict = dict()
@@ -375,9 +359,10 @@ class DepotDownloader:
         adapters = HTTPAdapter(self.max_servers, self.thread_num, 0, True)
         self.web.mount('http://', adapters)
         self.web.mount('https://', adapters)
-        self.servers = SingletonDeque()
-        self.num_entries_in_client_list = 0 # num of how many cdn auth token server can be used, unused for now
-        self.get_content_server(fetch_all_cdn_token=True, custom_servers=custom_servers)
+        self.servers:PriorityQueue[ContentServer] = PriorityQueue()
+        for i, server_url in enumerate(map(str, reversed(custom_servers)), start=1):
+            self.servers.put(ContentServer.from_str(server_url, priority=-i))
+        self.fetch_content_server(cell_id)
         self.tqdm = tqdm(
             total=self.manifest.size_original,
             desc=f'Depot {self.depot_id}',
@@ -409,16 +394,11 @@ class DepotDownloader:
 
         return chunk_saves
 
-    def get_content_server(self, rotate=False, fetch_all_cdn_token=False, cell_id=0, custom_servers:Iterable[str]=[]):
-        if custom_servers:
-            for server_str in map(str, custom_servers):
-                if server_str not in self.servers:
-                    self.servers.append(server_str)
-
-        if not self.servers:
+    def fetch_content_server(self, cell_id=0):
+        if self.servers.empty():
             try:
                 resp = webapi_get('IContentServerDirectoryService', 'GetServersForSteamPipe',
-                                  params={'cell_id': cell_id or self.cell_id, 'max_servers': self.max_servers})
+                                  params={'cell_id': cell_id, 'max_servers': self.max_servers})
                 if not isinstance(resp, dict):
                     raise ValueError(f"Not dict: {resp}")
                 content_servers = resp['response']['servers']
@@ -429,35 +409,61 @@ class DepotDownloader:
             for server in filter(lambda x: not (
                 x['type'] == 'OpenCache' or x.get('steam_china_only', False)
             ), content_servers):
-                server_str = f"{'https' if server['https_support'] == 'mandatory' else 'http'}://{server['host']}"
-                if not self.num_entries_in_client_list:
-                    self.num_entries_in_client_list = int(server.get('num_entries_in_client_list', 0))
-                if server_str not in self.servers:
-                    self.servers.append(server_str)
-                    self.log.debug('Appended server: ' + server_str)
+                # num of how many cdn auth token server can be used seems, we only use one at same time so it's ignored
+                #if self.servers.maxsize == 0:
+                #    self.servers.maxsize = server.get('num_entries_in_client_list', 0)
+                try:
+                    self.servers.put_nowait(ContentServer.from_dict(server))
+                except Full:
+                    pass
 
-        if not self.servers:
-            raise SteamError("Failed to fetch content servers")
+                self.log.debug('Appended server: ' + server['host'])
 
-        if rotate:
-            self.servers.rotate(-1)
 
-        server_str, token = self.servers[0], ''
-        if self.cdn is not None:
-            if fetch_all_cdn_token:
-                for server in self.servers:
-                    self.cdn.get_cdn_auth_token(self.app_id, self.depot_id, parse_url(server).host)
-            while True:
-                result:dict = self.cdn.get_cdn_auth_token(self.app_id, self.depot_id, parse_url(server_str).host)
-                if result['eresult'] in (EResult.OK, EResult.Fail): # Fail means token unneeded seems
-                    token = result['token']
+    def remove_content_server(self, cs:ContentServer) -> bool:
+        with self.servers.mutex:
+            try:
+                self.servers.queue.remove(cs)
+            except ValueError:
+                return False # For threading
+
+            heapify(self.servers.queue)
+
+            self.servers.unfinished_tasks -= 1
+            if self.servers.unfinished_tasks == 0:
+                self.servers.all_tasks_done.notify_all()
+
+            self.servers.not_full.notify()
+
+        self.log.debug(f'Removed server: {cs.parsed_url.host}')
+        return True
+
+    def get_content_server(self) -> ContentServer:
+        cs: ContentServer
+
+        while True:
+            if not self.servers._qsize():
+                raise SteamError("No content server")
+            cs = self.servers.queue[0]
+
+            if self.cdn and cs.parsed_url.query is None:
+                self.remove_content_server(cs)
+                try:
+                    msg = self.cdn.get_cdn_auth_token(self.depot_id, cs.parsed_url.host, self.app_id)
+                    cs = cs.replace_token(msg.token, msg.expiration_time)
                     break
-                else:
-                    self.servers.remove(server_str)
-                    self.log.warning(f'Removed server: {server_str}\nBecause error code {result['eresult']} when try to get cdn auth token.')
-                    server_str = self.servers[0]
+                except Exception as e:
+                    if isinstance(e, SteamError) and e.eresult == EResult.Fail: # Fail means token unneeded seems
+                        cs = cs.replace_token('')
+                        break
+                    else:
+                        self.log.warning(f'{e}')
+            else:
+                return cs
 
-        return server_str, token
+        self.servers.put(cs)
+        self.log.info('Updated server token: ' + cs.parsed_url.host)
+        return cs
 
     def discard_paths_in_manifest(self, paths_in_dir:set[str]=set()):
         for depot_file in self.manifest:
@@ -516,7 +522,7 @@ class DepotDownloader:
             try:
                 executor.shutdown(cancel_futures=True)
                 self.tqdm.clear()
-                with self.lock:
+                with self.chunk_dict_lock:
                     self.save_chunk_dict()
             except KeyboardInterrupt:
                 pass
@@ -526,7 +532,7 @@ class DepotDownloader:
         if future.cancelled() or future.exception() is not None:
             return
         self.tqdm.update(chunk_size)
-        with self.lock:
+        with self.chunk_dict_lock:
             self.chunk_dict[path].append(chunk_key)
             percentage = int(round(self.tqdm.n / self.tqdm.total * 100))
             new_name = f"{self.depot_id} - {percentage}%.json"
@@ -584,10 +590,11 @@ def main(new_args=None):
             manifests.append(manifest)
             depot_keys[manifest.depot_id] = unhexlify(depot_key)
 
-    server_set = set()
+    servers:list[str] = list()
     if args.server_list:
         for server in args.server_list:
-            server_set.update(server.split(','))
+            server = str(server)
+            servers.extend(server.split(','))
 
     cdn = None
     if args.login_anonymously:
@@ -633,7 +640,7 @@ def main(new_args=None):
             cdn_client=cdn,
             thread_num=args.thread,
             save_path=save_path,
-            custom_servers=server_set,
+            custom_servers=servers,
             level=args.level,
             retry_num=args.retry,
             max_servers=args.max_servers,
