@@ -663,6 +663,10 @@ def main(new_args=None):
             manifests.append(manifest)
             depot_keys[manifest.depot_id] = unhexlify(depot_key)
 
+    keys = {(m.depot_id, m.gid) for m in manifests}
+    if len(keys) != len(manifests):
+        parser.error("Duplicate manifests found")
+
     servers:list[str] = list()
     if args.server_list:
         for server in args.server_list:
