@@ -311,6 +311,7 @@ class ContentServer:
             query_expiration_time=0,
             parsed_url=parsed_url,
             raw_dict={
+                'type': 'CDN', # in case it is, fallback to SteamCache later if not
                 'host': parsed_url.host,
                 'vhost': parsed_url.host,
                 'https_support': 'unavailable' if parsed_url.scheme == 'http' else 'mandatory',
@@ -475,7 +476,7 @@ class DepotDownloader:
             else:
                 cs = self.active_content_server
 
-            if not self.cdn:
+            if not self.cdn or cs.raw_dict.get('type', '') is not 'CDN':
                 return cs
 
             query = cs.parsed_url.query
@@ -491,9 +492,8 @@ class DepotDownloader:
                 msg = self.cdn.get_cdn_auth_token(self.depot_id, cs.parsed_url.host, self.app_id)
             except SteamError as e:
                 if e.eresult == EResult.Fail:
-                    cs = cs.replace_token('')
+                    cs.raw_dict['type'] = 'SteamCache' # treat as SteamCache if cdn token failed to fetch
                     self.active_content_server = cs
-                    self.log.info(f'Content server does not require a token: {cs.parsed_url.host}')
                     return cs
                 last_token_error = e
                 self.log.warning(f'CDN token request failed for {cs.parsed_url.host}: {e}')
@@ -505,7 +505,7 @@ class DepotDownloader:
             else:
                 cs = cs.replace_token(msg.token.removeprefix('?'), msg.expiration_time)
                 self.active_content_server = cs
-                self.log.info('Updated server token: ' + cs.parsed_url.host)
+                self.log.info('Token updated for CDN: ' + cs.parsed_url.host)
                 return cs
 
     def discard_paths_in_manifest(self, paths_in_dir:set[str]=set()):
