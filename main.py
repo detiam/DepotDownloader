@@ -475,7 +475,7 @@ class DepotDownloader:
             else:
                 cs = self.active_content_server
 
-            if not self.cdn or cs.raw_dict.get('type', '') is not 'CDN':
+            if not self.cdn or cs.raw_dict.get('type', '') != 'CDN':
                 return cs
 
             query = cs.parsed_url.query
