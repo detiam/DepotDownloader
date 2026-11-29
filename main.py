@@ -14,7 +14,6 @@ import pip_system_certs.wrapt_requests; pip_system_certs.wrapt_requests.inject_t
 import os
 import re
 import sys
-from collections import deque
 import gevent
 import vdf
 import time
@@ -32,6 +31,8 @@ from binascii import crc32, unhexlify
 from zipfile import ZipFile
 from heapq import heapify
 from threading import Lock
+from collections import deque
+from typing import Any
 from queue import PriorityQueue, Full
 from dataclasses import dataclass, field, replace
 from urllib3.util import parse_url, Url
@@ -337,7 +338,7 @@ class DepotDownloader:
                  retry_num=3,
                  max_servers=20,
                  cdn_client:CDNClient|None=None,
-                 custom_servers:list[str]=[],
+                 custom_servers:PriorityQueue[ContentServer]=PriorityQueue(),
                  save_path:Path|str|None=None,
                  verify_integrity=False,
                  level=logging.INFO):
@@ -370,10 +371,8 @@ class DepotDownloader:
         adapters = HTTPAdapter(self.max_servers, self.thread_num, 0, True)
         self.web.mount('http://', adapters)
         self.web.mount('https://', adapters)
-        self.servers:PriorityQueue[ContentServer] = PriorityQueue()
+        self.servers:PriorityQueue[ContentServer] = custom_servers
         self.active_content_server:ContentServer|None = None
-        for i, server_url in enumerate(map(str, reversed(custom_servers)), start=1):
-            self.servers.put(ContentServer.from_str(server_url, priority=-i))
         self.fetch_content_server(cell_id)
         self.tqdm = tqdm(
             total=self.manifest.size_original,
@@ -521,7 +520,7 @@ class DepotDownloader:
 
             compiled_pattern = re.compile(pattern)
             pending = deque()
-            in_flight:dict[Future, tuple[FileDownload, object, str, str, int, ContentServer]] = {}
+            in_flight:dict[Future, tuple[FileDownload, Any, str, str, int, ContentServer]] = {}
 
             for depot_file in self.manifest:
                 posix_filename = Path(depot_file.filename).as_posix()
@@ -673,6 +672,10 @@ def main(new_args=None):
             server = str(server)
             servers.extend(server.split(','))
 
+    cservers:PriorityQueue[ContentServer] = PriorityQueue()
+    for i, server_url in enumerate(map(str, reversed(servers)), start=1):
+        cservers.put(ContentServer.from_str(server_url, priority=-i))
+
     cdn = None
     if args.login_anonymously:
         client = SteamClient()
@@ -717,13 +720,14 @@ def main(new_args=None):
             cdn_client=cdn,
             thread_num=args.thread,
             save_path=save_path,
-            custom_servers=servers,
+            custom_servers=cservers,
             level=args.level,
             retry_num=args.retry,
             max_servers=args.max_servers,
             app_id=args.app_id,
             cell_id=args.cell_id,
             verify_integrity=args.verify_integrity) as d:
+            cservers = d.servers
             d.download(args.regex_pattern, paths_in_dir)
         if save_path and separate_save_path:
             tqdm.write(resolve_extra_files(paths_in_dir, save_path), end='')
